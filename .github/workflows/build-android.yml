@@ -168,7 +168,11 @@ jobs:
           else
             npm install --legacy-peer-deps --no-audit --no-fund
           fi
-          CAP_VERSION=$(node -p 'require("@capacitor/core/package.json").version')
+          if [ ! -f node_modules/@capacitor/core/package.json ]; then
+            npm install --legacy-peer-deps --no-audit --no-fund --save-exact @capacitor/core@7
+          fi
+          CAP_VERSION=$(node -p 'require("./node_modules/@capacitor/core/package.json").version')
+          echo "Capacitor version: $CAP_VERSION"
           npm install --legacy-peer-deps --no-audit --no-fund --save-exact "@capacitor/android@$CAP_VERSION"
           npm install --legacy-peer-deps --no-audit --no-fund --save-dev --save-exact "@capacitor/cli@$CAP_VERSION"
 
