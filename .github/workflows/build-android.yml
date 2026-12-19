@@ -92,6 +92,20 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Extract mdppay-deploy.zip if present
+        run: |
+          if [ ! -f "package.json" ] && [ -f "mdppay-deploy.zip" ]; then
+            echo "Mengekstrak mdppay-deploy.zip..."
+            rm -rf _unzip_tmp
+            unzip -q -o mdppay-deploy.zip -d _unzip_tmp
+            SRC="_unzip_tmp"
+            [ -f "_unzip_tmp/mdppay-deploy/package.json" ] && SRC="_unzip_tmp/mdppay-deploy"
+            rm -rf "$SRC/.github"
+            cp -a "$SRC"/. .
+            rm -rf _unzip_tmp
+            ls -la
+          fi
+
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
