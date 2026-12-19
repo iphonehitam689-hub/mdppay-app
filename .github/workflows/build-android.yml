@@ -90,7 +90,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Extract mdppay-deploy.zip if present
         run: |
@@ -107,12 +107,12 @@ jobs:
           fi
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: "22"
 
       - name: Setup Java 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
@@ -162,9 +162,15 @@ jobs:
 
       - name: Install dependencies & Capacitor Android
         run: |
-          npm install --legacy-peer-deps --no-audit --no-fund
-          npm install --legacy-peer-deps --no-audit --no-fund @capacitor/core @capacitor/android
-          npm install --legacy-peer-deps --no-audit --no-fund -D @capacitor/cli
+          test -f package.json || { echo "::error::package.json tidak ditemukan"; exit 1; }
+          if [ -f package-lock.json ]; then
+            npm ci --legacy-peer-deps --no-audit --no-fund
+          else
+            npm install --legacy-peer-deps --no-audit --no-fund
+          fi
+          CAP_VERSION=$(node -p 'require("@capacitor/core/package.json").version')
+          npm install --legacy-peer-deps --no-audit --no-fund --save-exact "@capacitor/android@$CAP_VERSION"
+          npm install --legacy-peer-deps --no-audit --no-fund --save-dev --save-exact "@capacitor/cli@$CAP_VERSION"
 
       - name: Build web assets (dist)
         env:
@@ -309,6 +315,10 @@ jobs:
         run: |
           KEYSTORE_FILE="android/app/mdppay-release.jks"
           if [ -n "$KEYSTORE_B64" ]; then
+            if [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+              echo "::error::GitHub Secrets signing belum lengkap"
+              exit 1
+            fi
             echo "Memakai keystore rilis permanen dari GitHub Secrets."
             echo "$KEYSTORE_B64" | base64 -d > "$KEYSTORE_FILE"
             FINAL_STORE_PASS="$KEYSTORE_PASSWORD"
@@ -316,6 +326,10 @@ jobs:
             FINAL_KEY_PASS="$KEY_PASSWORD"
             echo "GENERATED_KEYSTORE=false" >> "$GITHUB_ENV"
           else
+            if [ "$IS_PRIVATE_REPO" != "true" ]; then
+              echo "::error::Release membutuhkan keystore permanen pada repository public. Atur GitHub Secrets atau gunakan debug."
+              exit 1
+            fi
             echo "Keystore GitHub Secrets belum diatur — membuat keystore rilis baru otomatis (RSA 2048, berlaku 25 tahun)."
             FINAL_STORE_PASS="$(openssl rand -hex 16)"
             FINAL_KEY_PASS="$FINAL_STORE_PASS"
@@ -351,50 +365,44 @@ jobs:
             fi
           fi
 
+          echo "::add-mask::$FINAL_STORE_PASS"
+          echo "::add-mask::$FINAL_KEY_PASS"
+          umask 077
           cat > android/key.properties <<EOF
           storeFile=${GITHUB_WORKSPACE}/android/app/mdppay-release.jks
           storePassword=${FINAL_STORE_PASS}
           keyAlias=${FINAL_ALIAS}
           keyPassword=${FINAL_KEY_PASS}
           EOF
-          node -e '
-            const fs = require("fs");
-            const p = "android/app/build.gradle";
-            let txt = fs.readFileSync(p, "utf8");
-            const loadBlock = `
-            def keystoreProperties = new Properties()
-            def keystorePropertiesFile = rootProject.file("key.properties")
-            if (keystorePropertiesFile.exists()) {
-                keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
-            }
-            `;
-            txt = loadBlock + "\n" + txt;
-            txt = txt.replace(/buildTypes\s*\{/, `signingConfigs {
-                    release {
-                        if (keystorePropertiesFile.exists()) {
-                            storeFile file(keystoreProperties["storeFile"])
-                            storePassword keystoreProperties["storePassword"]
-                            keyAlias keystoreProperties["keyAlias"]
-                            keyPassword keystoreProperties["keyPassword"]
-                        }
-                    }
-                }
-                buildTypes {`);
-            txt = txt.replace(/release\s*\{/, `release {
-                        if (keystorePropertiesFile.exists()) {
-                            signingConfig signingConfigs.release
-                        }`);
-            fs.writeFileSync(p, txt);
-          '
+          cat > android/app/mdp-signing.gradle <<'GRADLE'
+          def props = new Properties()
+          rootProject.file("key.properties").withInputStream { props.load(it) }
+          android {
+              signingConfigs {
+                  mdpRelease {
+                      storeFile file(props.getProperty("storeFile"))
+                      storePassword props.getProperty("storePassword")
+                      keyAlias props.getProperty("keyAlias")
+                      keyPassword props.getProperty("keyPassword")
+                  }
+              }
+              buildTypes {
+                  release {
+                      signingConfig signingConfigs.mdpRelease
+                  }
+              }
+          }
+          GRADLE
+          printf '\napply from: "mdp-signing.gradle"\n' >> android/app/build.gradle
 
       - name: Build Android outputs
         run: |
           cd android
           chmod +x gradlew
           if [ "$BUILD_TYPE" = "debug" ]; then
-            ./gradlew assembleDebug --no-daemon
+            ./gradlew assembleDebug --no-daemon --stacktrace
           else
-            ./gradlew assembleRelease bundleRelease --no-daemon
+            ./gradlew assembleRelease bundleRelease --no-daemon --stacktrace
           fi
 
       - name: Upload APK artifact
@@ -402,7 +410,7 @@ jobs:
         with:
           name: mdppay-apk-v${{ env.VERSION_NAME }}
           path: android/app/build/outputs/apk/**/*.apk
-          if-no-files-found: warn
+          if-no-files-found: error
 
       - name: Upload AAB artifact (Play Store)
         if: env.BUILD_TYPE == 'release'
@@ -410,7 +418,7 @@ jobs:
         with:
           name: mdppay-aab-v${{ env.VERSION_NAME }}
           path: android/app/build/outputs/bundle/**/*.aab
-          if-no-files-found: warn
+          if-no-files-found: error
 
       - name: Upload Keystore artifact (private repo only)
         if: env.BUILD_TYPE == 'release' && env.GENERATED_KEYSTORE == 'true' && github.event.repository.private == true
