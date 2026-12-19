@@ -1,0 +1,72 @@
+name: Build Website cPanel
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'src/**'
+      - 'public/**'
+      - 'php-cpanel/**'
+      - 'scripts/make-php-zip.py'
+      - 'index.html'
+      - 'package.json'
+      - 'vite.config.ts'
+      - '.github/workflows/build-website.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-website:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Build website for subfolder deployment
+        run: npm run build
+        env:
+          # Do not set VITE_MEMBER_ONLY here. The cPanel website must show
+          # the admin navigation; the Android workflow controls its own build mode.
+          VITE_API_BASE_URL: ''
+
+      - name: Verify frontend build
+        run: |
+          test -s dist/index.html
+          test -d dist/assets
+          find dist/assets -maxdepth 1 -type f | grep -Eq '\.(js|mjs)$'
+          find dist/assets -maxdepth 1 -type f | grep -Eq '\.css$'
+
+      - name: Create cPanel deployment ZIP
+        run: python3 scripts/make-php-zip.py
+
+      - name: Create frontend-only ZIP
+        run: |
+          cd dist
+          zip -qr ../mdppay-website-dist.zip .
+
+      - name: Upload cPanel deployment package
+        uses: actions/upload-artifact@v4
+        with:
+          name: mdppay-cpanel-ready
+          path: mdppay-cpanel-php.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload frontend-only package
+        uses: actions/upload-artifact@v4
+        with:
+          name: mdppay-website-dist
+          path: mdppay-website-dist.zip
+          if-no-files-found: error
+          retention-days: 14
