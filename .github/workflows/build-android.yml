@@ -169,7 +169,43 @@ jobs:
       - name: Build web assets (dist)
         env:
           VITE_API_BASE_URL: ${{ env.API_BASE_URL }}
-        run: npm run build
+        run: |
+          BASE_CLEAN="${API_BASE_URL%/}"
+          rm -f /tmp/custom-app-logo.png
+          if [[ "$BASE_CLEAN" == https://* ]]; then
+            HTTP_CODE="$(curl -sSL --max-time 15 -o /tmp/custom-app-logo.png -w '%{http_code}' "${BASE_CLEAN}/api/app-logo" || echo '000')"
+            if [ "$HTTP_CODE" = "200" ] && python3 -c "import sys; d=open('/tmp/custom-app-logo.png','rb').read(8); sys.exit(0 if d==b'\x89PNG\r\n\x1a\n' else 1)"; then
+              echo "Logo kustom ditemukan di ${BASE_CLEAN}/api/app-logo"
+              python3 -c "import PIL" 2>/dev/null || python3 -m pip install --quiet --disable-pip-version-check --break-system-packages pillow || python3 -m pip install --quiet --disable-pip-version-check pillow
+              python3 -c '
+          import os
+          from PIL import Image
+          src = Image.open("/tmp/custom-app-logo.png").convert("RGBA")
+          bg_hex = os.environ.get("THEME_COLOR", "#0F766E")
+          def square_fit(img, size):
+              w, h = img.size
+              m = min(w, h)
+              box = ((w-m)//2, (h-m)//2, (w+m)//2, (h+m)//2)
+              return img.crop(box).resize((size, size), Image.Resampling.LANCZOS)
+          def maskable(img, size, ratio=0.76):
+              canvas = Image.new("RGBA", (size, size), bg_hex)
+              inner = square_fit(img, int(size * ratio))
+              pos = ((size - inner.width)//2, (size - inner.height)//2)
+              canvas.paste(inner, pos, inner)
+              return canvas
+          os.makedirs("public", exist_ok=True)
+          square_fit(src, 192).save("public/pwa-192x192.png", "PNG")
+          square_fit(src, 512).save("public/pwa-512x512.png", "PNG")
+          square_fit(src, 180).save("public/apple-touch-icon.png", "PNG")
+          maskable(src, 512, 0.76).save("public/pwa-maskable-512x512.png", "PNG")
+          print("Ikon PWA diperbarui dengan logo kustom.")
+          '
+            else
+              rm -f /tmp/custom-app-logo.png
+              echo "Tidak ada logo kustom aktif (HTTP $HTTP_CODE), memakai ikon bawaan."
+            fi
+          fi
+          npm run build
 
       - name: Add & Sync Capacitor Android
         run: |
@@ -177,6 +213,54 @@ jobs:
             npx cap add android
           fi
           npx cap sync android
+
+      - name: Apply custom Android launcher icons (if uploaded)
+        run: |
+          if [ -f /tmp/custom-app-logo.png ] && [ -d android/app/src/main/res ]; then
+            python3 -c '
+          import os
+          from PIL import Image, ImageDraw
+          src = Image.open("/tmp/custom-app-logo.png").convert("RGBA")
+          bg_hex = os.environ.get("THEME_COLOR", "#0F766E")
+          def square_fit(img, size):
+              w, h = img.size
+              m = min(w, h)
+              box = ((w-m)//2, (h-m)//2, (w+m)//2, (h+m)//2)
+              return img.crop(box).resize((size, size), Image.Resampling.LANCZOS)
+          def round_fit(img, size):
+              sq = square_fit(img, size)
+              mask = Image.new("L", (size, size), 0)
+              ImageDraw.Draw(mask).ellipse((0, 0, size, size), fill=255)
+              out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+              out.paste(sq, (0, 0), mask)
+              return out
+          def adaptive_fg(img, size, ratio=0.66):
+              canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+              inner = square_fit(img, int(size * ratio))
+              pos = ((size - inner.width)//2, (size - inner.height)//2)
+              canvas.paste(inner, pos, inner)
+              return canvas
+          densities = {
+              "mipmap-mdpi": (48, 108),
+              "mipmap-hdpi": (72, 162),
+              "mipmap-xhdpi": (96, 216),
+              "mipmap-xxhdpi": (144, 324),
+              "mipmap-xxxhdpi": (192, 432),
+          }
+          res_root = "android/app/src/main/res"
+          for folder, (legacy, fg) in densities.items():
+              d = os.path.join(res_root, folder)
+              os.makedirs(d, exist_ok=True)
+              square_fit(src, legacy).save(os.path.join(d, "ic_launcher.png"), "PNG")
+              round_fit(src, legacy).save(os.path.join(d, "ic_launcher_round.png"), "PNG")
+              adaptive_fg(src, fg).save(os.path.join(d, "ic_launcher_foreground.png"), "PNG")
+          val_dir = os.path.join(res_root, "values")
+          os.makedirs(val_dir, exist_ok=True)
+          with open(os.path.join(val_dir, "ic_launcher_background.xml"), "w") as f:
+              f.write(f"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    <color name=\"ic_launcher_background\">{bg_hex}</color>\n</resources>\n")
+          print("Semua ikon launcher Android diperbarui.")
+          '
+          fi
 
       - name: Apply Package ID, Version & Google Play SDK levels
         run: |
@@ -214,52 +298,94 @@ jobs:
             }
           '
 
-      - name: Configure release signing (if secrets are provided)
+      - name: Configure release signing (secrets or auto-generated keystore)
         if: env.BUILD_TYPE == 'release'
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          IS_PRIVATE_REPO: ${{ github.event.repository.private }}
         run: |
+          KEYSTORE_FILE="android/app/mdppay-release.jks"
           if [ -n "$KEYSTORE_B64" ]; then
-            echo "$KEYSTORE_B64" | base64 -d > android/app/mdppay-release.jks
-            cat > android/key.properties <<EOF
-          storeFile=${GITHUB_WORKSPACE}/android/app/mdppay-release.jks
-          storePassword=${KEYSTORE_PASSWORD}
-          keyAlias=${KEY_ALIAS}
-          keyPassword=${KEY_PASSWORD}
-          EOF
-            node -e '
-              const fs = require("fs");
-              const p = "android/app/build.gradle";
-              let txt = fs.readFileSync(p, "utf8");
-              const loadBlock = `
-              def keystoreProperties = new Properties()
-              def keystorePropertiesFile = rootProject.file("key.properties")
-              if (keystorePropertiesFile.exists()) {
-                  keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
-              }
-              `;
-              txt = loadBlock + "\n" + txt;
-              txt = txt.replace(/buildTypes\s*\{/, `signingConfigs {
-                      release {
-                          if (keystorePropertiesFile.exists()) {
-                              storeFile file(keystoreProperties["storeFile"])
-                              storePassword keystoreProperties["storePassword"]
-                              keyAlias keystoreProperties["keyAlias"]
-                              keyPassword keystoreProperties["keyPassword"]
-                          }
-                      }
-                  }
-                  buildTypes {`);
-              txt = txt.replace(/release\s*\{/, `release {
-                          if (keystorePropertiesFile.exists()) {
-                              signingConfig signingConfigs.release
-                          }`);
-              fs.writeFileSync(p, txt);
-            '
+            echo "Memakai keystore rilis permanen dari GitHub Secrets."
+            echo "$KEYSTORE_B64" | base64 -d > "$KEYSTORE_FILE"
+            FINAL_STORE_PASS="$KEYSTORE_PASSWORD"
+            FINAL_ALIAS="$KEY_ALIAS"
+            FINAL_KEY_PASS="$KEY_PASSWORD"
+            echo "GENERATED_KEYSTORE=false" >> "$GITHUB_ENV"
+          else
+            echo "Keystore GitHub Secrets belum diatur — membuat keystore rilis baru otomatis (RSA 2048, berlaku 25 tahun)."
+            FINAL_STORE_PASS="$(openssl rand -hex 16)"
+            FINAL_KEY_PASS="$FINAL_STORE_PASS"
+            FINAL_ALIAS="mdppay-key"
+            SAFE_CN="$(printf '%s' "$APP_NAME" | tr -cd 'A-Za-z0-9 -' | head -c 40)"
+            [ -z "$SAFE_CN" ] && SAFE_CN="MDP Pay"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_FILE" \
+              -alias "$FINAL_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 9125 \
+              -storepass "$FINAL_STORE_PASS" \
+              -keypass "$FINAL_KEY_PASS" \
+              -dname "CN=${SAFE_CN}, OU=Mobile, O=${SAFE_CN}, L=Jakarta, S=DKI Jakarta, C=ID"
+            echo "GENERATED_KEYSTORE=true" >> "$GITHUB_ENV"
+            if [ "$IS_PRIVATE_REPO" = "true" ]; then
+              mkdir -p _keystore_out
+              cp "$KEYSTORE_FILE" _keystore_out/mdppay-release.jks
+              B64_KS="$(base64 -w 0 "$KEYSTORE_FILE")"
+              cat > _keystore_out/KEYSTORE-INFO.txt <<KSINFO
+          Simpan file ini di tempat aman! Jangan dibagikan ke publik.
+
+          ANDROID_KEYSTORE_PASSWORD=${FINAL_STORE_PASS}
+          ANDROID_KEY_ALIAS=${FINAL_ALIAS}
+          ANDROID_KEY_PASSWORD=${FINAL_KEY_PASS}
+          ANDROID_KEYSTORE_BASE64=${B64_KS}
+
+          Masukkan 4 nilai di atas ke GitHub Repository:
+          Settings -> Secrets and variables -> Actions -> New repository secret
+          agar setiap update aplikasi di Google Play Store memakai signature yang sama.
+          KSINFO
+            else
+              echo "PERINGATAN KEAMANAN: Repo bersifat PUBLIC sehingga file keystore tidak diunggah ke artifact agar kunci privat tidak terekspos publik. Ubah repo ke Private jika ingin mengunduh keystore otomatis."
+            fi
           fi
+
+          cat > android/key.properties <<EOF
+          storeFile=${GITHUB_WORKSPACE}/android/app/mdppay-release.jks
+          storePassword=${FINAL_STORE_PASS}
+          keyAlias=${FINAL_ALIAS}
+          keyPassword=${FINAL_KEY_PASS}
+          EOF
+          node -e '
+            const fs = require("fs");
+            const p = "android/app/build.gradle";
+            let txt = fs.readFileSync(p, "utf8");
+            const loadBlock = `
+            def keystoreProperties = new Properties()
+            def keystorePropertiesFile = rootProject.file("key.properties")
+            if (keystorePropertiesFile.exists()) {
+                keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+            }
+            `;
+            txt = loadBlock + "\n" + txt;
+            txt = txt.replace(/buildTypes\s*\{/, `signingConfigs {
+                    release {
+                        if (keystorePropertiesFile.exists()) {
+                            storeFile file(keystoreProperties["storeFile"])
+                            storePassword keystoreProperties["storePassword"]
+                            keyAlias keystoreProperties["keyAlias"]
+                            keyPassword keystoreProperties["keyPassword"]
+                        }
+                    }
+                }
+                buildTypes {`);
+            txt = txt.replace(/release\s*\{/, `release {
+                        if (keystorePropertiesFile.exists()) {
+                            signingConfig signingConfigs.release
+                        }`);
+            fs.writeFileSync(p, txt);
+          '
 
       - name: Build Android outputs
         run: |
@@ -285,3 +411,12 @@ jobs:
           name: mdppay-aab-v${{ env.VERSION_NAME }}
           path: android/app/build/outputs/bundle/**/*.aab
           if-no-files-found: warn
+
+      - name: Upload Keystore artifact (private repo only)
+        if: env.BUILD_TYPE == 'release' && env.GENERATED_KEYSTORE == 'true' && github.event.repository.private == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: mdppay-keystore-v${{ env.VERSION_NAME }}
+          path: _keystore_out/*
+          retention-days: 30
+          if-no-files-found: ignore
