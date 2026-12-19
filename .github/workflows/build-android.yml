@@ -330,13 +330,11 @@ jobs:
             FINAL_KEY_PASS="$KEY_PASSWORD"
             echo "GENERATED_KEYSTORE=false" >> "$GITHUB_ENV"
           else
-            if [ "$IS_PRIVATE_REPO" != "true" ]; then
-              echo "::error::Release membutuhkan keystore permanen pada repository public. Atur GitHub Secrets atau gunakan debug."
-              exit 1
-            fi
             echo "Keystore GitHub Secrets belum diatur — membuat keystore rilis baru otomatis (RSA 2048, berlaku 25 tahun)."
             FINAL_STORE_PASS="$(openssl rand -hex 16)"
             FINAL_KEY_PASS="$FINAL_STORE_PASS"
+            echo "::add-mask::$FINAL_STORE_PASS"
+            umask 077
             FINAL_ALIAS="mdppay-key"
             SAFE_CN="$(printf '%s' "$APP_NAME" | tr -cd 'A-Za-z0-9 -' | head -c 40)"
             [ -z "$SAFE_CN" ] && SAFE_CN="MDP Pay"
@@ -365,7 +363,7 @@ jobs:
           agar setiap update aplikasi di Google Play Store memakai signature yang sama.
           KSINFO
             else
-              echo "PERINGATAN KEAMANAN: Repo bersifat PUBLIC sehingga file keystore tidak diunggah ke artifact agar kunci privat tidak terekspos publik. Ubah repo ke Private jika ingin mengunduh keystore otomatis."
+              echo "PERINGATAN: Keystore sementara tidak diunggah pada repo public. Build berikutnya akan memiliki signature berbeda jika Secrets belum diatur."
             fi
           fi
 
